@@ -43,3 +43,10 @@ Status at verification: `ACTIVE_HEALTHY`
 - Test on a real Android phone and a narrow viewport.
 
 Do not invite paying customers until these tests pass. The Stage 2 frontend is integrated but not yet production-approved. No payment gateway, subscription billing, automated reminders, or production monitoring is included.
+
+## Platform owner Admin Dashboard
+
+- Authorization: the browser calls the `is_platform_admin()` RPC after sign-in/session restore. Only an exact `true` shows the Platform menu and `#/admin` routes; any error or other value fails closed. `profiles.role` is user-editable and is never used.
+- Data: `admin_platform_stats()` and `admin_list_accounts()` (`supabase/admin-functions.sql`) are SECURITY DEFINER, re-check `is_platform_admin()` on every call, and return counts and account metadata only. No table policies were widened; landlords still only see their own rows. No service-role key is used anywhere in the frontend.
+- **Before the admin screens work in production:** run `supabase/admin-functions.sql` in the Supabase SQL editor, then run `supabase/admin-verify.sql` (read-only, always rolls back; every line of the report must start with `PASS`).
+- Screens: `#/admin` (overview) and `#/admin/accounts` (searchable, paginated list). Read-only for now; no suspend/delete actions exist.

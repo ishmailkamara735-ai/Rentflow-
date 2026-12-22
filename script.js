@@ -443,6 +443,7 @@ let supabaseClient = null;
 let currentUser = null;
 let remoteMode = false;
 let remoteHydrating = false;
+let isAdmin = false; // UI flag only. Set ONLY from the is_platform_admin() RPC; every admin RPC re-checks on the server.
 
 function persistRemote(label, operation, kind) {
   if (!currentUser || !supabaseClient) return;
@@ -496,6 +497,7 @@ const AuthService = {
     currentUser = data.user;
     Session.exitDemo(); remoteMode = true;
     try { await hydrateWorkspace(); } catch (e) { currentUser = null; remoteMode = false; await supabaseClient.auth.signOut(); throw e; }
+    await AdminService.check();
     return data;
   },
   async signUp({ full_name, email, phone, company, password }) {
@@ -508,6 +510,7 @@ const AuthService = {
     if (data.session && data.user) {
       currentUser = data.user; Session.exitDemo(); remoteMode = true;
       try { await hydrateWorkspace(); } catch (e) { currentUser = null; remoteMode = false; await supabaseClient.auth.signOut(); throw e; }
+    await AdminService.check();
     }
     return data;
   },
@@ -521,7 +524,7 @@ const AuthService = {
       const { error } = await supabaseClient.auth.signOut();
       if (error) throw error;
     }
-    currentUser = null; remoteMode = false; Session.exitDemo();
+    currentUser = null; remoteMode = false; Session.exitDemo(); AdminService.reset();
     Store.load(); currencyCode = db().settings.currency || 'SLE'; syncUser();
     location.hash = '#/login';
   },
@@ -529,10 +532,35 @@ const AuthService = {
 /** Demo mode is an explicit, labelled preview switch — it is NOT a login. */
 const Session = {
   get demo() { try { return sessionStorage.getItem(CONFIG.sessionKey) === '1'; } catch (e) { return false; } },
-  enterDemo() { currentUser = null; remoteMode = false; Store.load(); try { sessionStorage.setItem(CONFIG.sessionKey, '1'); } catch (e) { /* ignore */ } syncUser(); },
+  enterDemo() { currentUser = null; remoteMode = false; isAdmin = false; Store.load(); try { sessionStorage.setItem(CONFIG.sessionKey, '1'); } catch (e) { /* ignore */ } syncUser(); },
   exitDemo() { try { sessionStorage.removeItem(CONFIG.sessionKey); } catch (e) { /* ignore */ } },
 };
 const isAuthenticated = () => Session.demo || !!currentUser;
+
+/** Platform-owner access. The browser only ASKS the database; it never decides.
+    - Authorization source: RPC is_platform_admin() (public.platform_admins table). NOT profiles.role.
+    - Fails closed: any error, missing client or non-`true` answer means "not admin".
+    - admin_platform_stats() / admin_list_accounts() re-verify admin status inside the database on every call. */
+const AdminService = {
+  async check() {
+    isAdmin = false;
+    if (supabaseClient && currentUser && !Session.demo) {
+      try { const { data, error } = await supabaseClient.rpc('is_platform_admin'); isAdmin = !error && data === true; }
+      catch (e) { isAdmin = false; }
+    }
+    syncUser();
+    return isAdmin;
+  },
+  reset() { isAdmin = false; syncUser(); },
+  async stats() {
+    const { data, error } = await supabaseClient.rpc('admin_platform_stats');
+    if (error) throw error; return data;
+  },
+  async accounts({ search, limit, offset }) {
+    const { data, error } = await supabaseClient.rpc('admin_list_accounts', { p_search: search || null, p_limit: limit, p_offset: offset });
+    if (error) throw error; return data || [];
+  },
+};
 
 /* =========================================================================
    8. UI HELPERS
@@ -691,7 +719,7 @@ function groupedBars({ labels, periods, series, active, label }) {
     g += `<g class="group${periods && periods[i] === active ? ' active' : ''}"${pick}><rect class="hit" x="${gx}" y="${m.t}" width="${gw}" height="${ih + m.b}" rx="6"/>`;
     series.forEach((s, k) => {
       const h = (s.values[i] / maxV) * ih;
-      g += `<rect class="bar ${s.cls}" x="${bx0 + bw * k}" y="${m.t + ih - h}" width="${bw - 2}" height="${Math.max(h, s.values[i] > 0 ? 2 : 0)}" rx="3"><title>${esc(lab)} — ${esc(s.name)}: ${esc(money(s.values[i]))}</title></rect>`;
+      g += `<rect class="bar ${s.cls}" x="${bx0 + bw * k}" y="${m.t + ih - h}" width="${bw - 2}" height="${Math.max(h, s.values[i] > 0 ? 2 : 0)}" rx="3"><title>${esc(lab)} — ${esc(s.name)}: ${esc((s.fmt || money)(s.values[i]))}</title></rect>`;
     });
     g += `<text x="${gx + gw / 2}" y="${H - 10}" text-anchor="middle">${esc(lab)}</text></g>`;
   });
@@ -1119,6 +1147,73 @@ function viewSettings() {
     </div>`);
 }
 
+/* ---------- PLATFORM ADMIN (owner only; enforced server-side) ---------- */
+let adminToken = 0;
+const adminRoute = () => location.hash.startsWith('#/admin');
+const fmtTs = v => (v ? new Date(v).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Never');
+const n0 = v => Number(v) || 0;
+function adminErrorState(e) {
+  const code = String((e && e.code) || ''), msg = String((e && e.message) || '');
+  if (code === '42501' || /not authorized/i.test(msg)) { isAdmin = false; syncUser(); return emptyState({ ic: 'shield', title: 'Access denied', text: 'This area is only available to RentFlow platform owners.', action: '<a class="btn btn-primary" href="#/dashboard">Go to dashboard</a>' }); }
+  if (code === 'PGRST202' || code === '42883' || /could not find the function|does not exist/i.test(msg)) return emptyState({ ic: 'alert', title: 'Admin database functions are not installed', text: 'Run supabase/admin-functions.sql in the Supabase SQL editor, then reload this page.' });
+  return emptyState({ ic: 'alert', title: 'Could not load platform data', text: 'Check your connection and try again.', action: '<button class="btn btn-primary" type="button" data-action="admin-refresh">Try again</button>' });
+}
+async function viewAdminOverview() {
+  setTitle('Platform overview'); const token = ++adminToken;
+  const head = pageHead('Platform overview', 'Accounts and activity across all of RentFlow.', `<a class="btn btn-secondary" href="#/admin/accounts">${icon('users')}Manage accounts</a><button class="btn btn-secondary" type="button" data-action="admin-refresh">Refresh</button>`, { noDemo: true });
+  setView(head + `<div class="card">${emptyState({ ic: 'clock', title: 'Loading platform data…', text: 'Fetching the latest figures.' })}</div>`);
+  let s;
+  try { s = await AdminService.stats(); }
+  catch (e) { console.error('RentFlow admin stats failed:', e); if (token === adminToken && adminRoute()) setView(head + `<div class="card">${adminErrorState(e)}</div>`); return; }
+  if (token !== adminToken || !adminRoute()) return;
+  const units = n0(s.units), occ = n0(s.occupied_units), pct = units ? Math.round(occ / units * 100) : 0;
+  const months = (s.signups_by_month || []);
+  setView(`${head}
+    <div class="grid kpis">
+      ${kpi({ label: 'Registered accounts', value: n0(s.total_accounts).toLocaleString('en-GB'), ic: 'users', big: true, sub: `${n0(s.confirmed_accounts)} email-confirmed` })}
+      ${kpi({ label: 'New in 7 days', value: n0(s.accounts_7d), ic: 'plus', tone: n0(s.accounts_7d) ? 'ok' : '', sub: `${n0(s.accounts_30d)} in the last 30 days` })}
+      ${kpi({ label: 'Signed in (30 days)', value: n0(s.signed_in_30d), ic: 'clock', sub: 'Accounts with a recent sign-in' })}
+      ${kpi({ label: 'Landlords with properties', value: n0(s.landlords_with_properties), ic: 'key', sub: 'Accounts that have started using RentFlow' })}
+    </div>
+    <div class="grid kpis mt">
+      ${kpi({ label: 'Properties', value: n0(s.properties), ic: 'building' })}
+      ${kpi({ label: 'Rental units', value: units, ic: 'key', sub: `${occ} occupied · ${pct}%` })}
+      ${kpi({ label: 'Active tenants', value: n0(s.active_tenants), ic: 'users' })}
+      ${kpi({ label: 'Payments recorded', value: n0(s.payments_recorded), ic: 'card', sub: `${n0(s.payments_30d)} in the last 30 days` })}
+    </div>
+    <section class="card mt" aria-labelledby="su-h"><div class="card-head"><h2 id="su-h">New accounts — last 6 months</h2><span class="muted small">Updated ${esc(fmtTs(s.generated_at))}</span></div>
+      <div class="card-body" style="padding-bottom:4px">${groupedBars({ labels: months.map(m => periodLabel(m.month, true)), label: 'New accounts per month for the last six months', series: [{ name: 'New accounts', values: months.map(m => n0(m.count)), cls: 'c-col', fmt: v => String(v) }] })}</div>
+      <div class="legend"><span><i class="l-col"></i>New accounts</span></div></section>
+    <p class="muted small mt">Platform figures are totals and counts only. Landlords' property, tenant and payment records stay private to each account.</p>`);
+}
+function viewAdminAccounts() {
+  setTitle('Accounts'); const token = ++adminToken; const PAGE = 25;
+  const st = { rows: [], total: 0, loading: false, error: null, req: 0 };
+  setView(`${pageHead('Accounts', 'Everyone who has registered with RentFlow.', '<a class="btn btn-secondary" href="#/admin">Overview</a>', { noDemo: true })}
+    <div class="toolbar">${searchBox('q', 'Search name, email or business')}</div>
+    <div class="notice notice-info" style="margin-bottom:14px">${icon('info')}<span>Account details only. Landlords' properties, tenants and payments are private and are not shown here.</span></div>
+    <div id="results"></div>`);
+  const paint = () => {
+    if (token !== adminToken || !adminRoute()) return; const box = $('#results'); if (!box) return;
+    if (st.error) { box.innerHTML = `<div class="card">${adminErrorState(st.error)}</div>`; return; }
+    if (!st.rows.length) { box.innerHTML = `<div class="card">${st.loading ? emptyState({ ic: 'clock', title: 'Loading accounts…', text: 'One moment.' }) : (F('q') ? noResults('accounts', false) : emptyState({ ic: 'users', title: 'No accounts yet', text: 'Registered accounts will appear here.' }))}</div>`; return; }
+    box.innerHTML = `<div class="card table-card"><div class="table-wrap"><table class="data"><thead><tr><th>Account</th><th>Business</th><th>Joined</th><th>Last sign-in</th><th>Email</th><th class="num">Properties</th><th class="num">Units</th><th class="num">Tenants</th></tr></thead><tbody>${st.rows.map(a => `<tr><td data-primary><div class="who"><span class="avatar">${esc(initials(a.full_name || a.email))}</span><div><b>${esc(a.full_name || '—')}</b><div class="muted small">${esc(a.email)}</div></div></div></td><td data-label="Business">${esc(a.business_name || '—')}</td><td data-label="Joined">${esc(fmtTs(a.created_at))}</td><td data-label="Last sign-in">${esc(fmtTs(a.last_sign_in_at))}</td><td data-label="Email">${a.email_confirmed ? badge('Confirmed', 'ok') : badge('Unconfirmed', 'warn')}</td><td data-label="Properties" class="num">${n0(a.property_count)}</td><td data-label="Units" class="num">${n0(a.unit_count)}</td><td data-label="Tenants" class="num">${n0(a.tenant_count)}</td></tr>`).join('')}</tbody></table></div>${st.rows.length < st.total ? `<div class="table-foot"><span>Showing ${st.rows.length} of ${st.total}</span><button class="btn btn-secondary btn-sm" type="button" data-action="admin-more"${st.loading ? ' disabled' : ''}>Show more</button></div>` : `<div class="table-foot"><span>${plural(st.total, 'account')}</span></div>`}</div>`;
+  };
+  const load = async reset => {
+    const req = ++st.req; if (reset) { st.rows = []; st.total = 0; } st.loading = true; st.error = null; paint();
+    try {
+      const rows = await AdminService.accounts({ search: F('q').trim(), limit: PAGE, offset: reset ? 0 : st.rows.length });
+      if (req !== st.req || token !== adminToken) return;
+      st.rows = st.rows.concat(rows); st.total = rows.length ? n0(rows[0].total_count) : st.rows.length;
+    } catch (e) { if (req !== st.req) return; console.error('RentFlow admin accounts failed:', e); st.error = e; }
+    st.loading = false; paint();
+  };
+  let timer = null;
+  ui.refresh = () => { clearTimeout(timer); timer = setTimeout(() => load(true), 300); };
+  ui.adminMore = () => load(false);
+  load(true);
+}
+
 /* ---------- 404 ---------- */
 function viewNotFound() { setTitle('Page not found'); setView(pageHead('Page not found', '', '', { noDemo: true }) + `<div class="card">${emptyState({ ic: 'search', title: 'We could not find that page', text: 'The link may be broken or the page may have moved.', action: '<a class="btn btn-primary" href="#/dashboard">Go to dashboard</a>' })}</div>`); }
 
@@ -1181,6 +1276,7 @@ const ROUTES = {
   expenses: () => viewExpenses(),
   reports: () => viewReports(),
   settings: () => viewSettings(),
+  admin: parts => { if (!isAdmin) return viewNotFound(); if (!parts[1]) return viewAdminOverview(); return (parts[1] === 'accounts' && !parts[2]) ? viewAdminAccounts() : viewNotFound(); },
 };
 
 function parseHash() {
@@ -1193,7 +1289,8 @@ function syncUser() {
   $('#side-name').textContent = p.full_name || 'Landlord'; $('#side-avatar').textContent = initials(p.full_name); $('#top-avatar').textContent = initials(p.full_name);
   const demo = Session.demo;
   const banner = $('#demo-banner'); if (banner) banner.hidden = !demo;
-  const label = $('#side-account-label'); if (label) label.textContent = demo ? 'Demo workspace' : 'RentFlow account';
+  const label = $('#side-account-label'); if (label) label.textContent = demo ? 'Demo workspace' : (isAdmin ? 'Platform owner' : 'RentFlow account');
+  const platformNav = $('#nav-platform'); if (platformNav) platformNav.hidden = !isAdmin;
   const exit = $('#account-exit'); if (exit) exit.innerHTML = `<svg class="icon icon-sm" aria-hidden="true"><use href="#i-logout"/></svg>${demo ? 'Exit demo' : 'Sign out'}`;
 }
 function closeNav() { document.body.classList.remove('nav-open'); const b = $('.menu-btn'); if (b) b.setAttribute('aria-expanded', 'false'); }
@@ -1215,7 +1312,8 @@ function draw(keepState) {
   showApp(); closeNav();
   if (!keepState) { ui.filters = Object.assign({}, query); ui.limit = CONFIG.pageSize; ui.refresh = null; closeModal(); }
   (ROUTES[name] || viewNotFound)(parts, query);
-  $$('[data-nav]').forEach(a => { if (a.dataset.nav === name) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+  const navKey = name === 'admin' && parts[1] ? `admin-${parts[1]}` : name;
+  $$('[data-nav]').forEach(a => { if (a.dataset.nav === navKey) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
   if (!keepState) { window.scrollTo(0, 0); const h = $('#page-title'); if (h) h.focus({ preventScroll: true }); }
 }
 function renderRoute() { draw(true); }
@@ -1223,6 +1321,8 @@ function renderRoute() { draw(true); }
 const ACTIONS = {
   'open-nav': () => { document.body.classList.add('nav-open'); const b = $('.menu-btn'); if (b) b.setAttribute('aria-expanded', 'true'); },
   'close-nav': closeNav,
+  'admin-refresh': () => renderRoute(),
+  'admin-more': () => { if (ui.adminMore) ui.adminMore(); },
   'enter-demo': () => { Session.enterDemo(); currencyCode = db().settings.currency || 'SLE'; if (location.hash === '#/dashboard') draw(false); else location.hash = '#/dashboard'; },
   'exit-demo': () => { if (currentUser) AuthService.signOut().catch(e => toast(e.message, 'bad')); else { Session.exitDemo(); Store.load(); location.hash = '#/login'; } },
   'toggle-password': el => { const i = document.getElementById(el.dataset.target); const show = i.type === 'password'; i.type = show ? 'text' : 'password'; el.textContent = show ? 'Hide' : 'Show'; el.setAttribute('aria-label', show ? 'Hide password' : 'Show password'); },
@@ -1341,6 +1441,7 @@ async function init() {
       if (data.session?.user) {
         currentUser = data.session.user; Session.exitDemo(); remoteMode = true;
         await hydrateWorkspace();
+        await AdminService.check();
         if (!location.hash || location.hash === '#/login' || location.hash === '#/register') location.hash = '#/dashboard';
       }
     } catch (e) { currentUser = null; remoteMode = false; console.error('Could not restore RentFlow session:', e); }
