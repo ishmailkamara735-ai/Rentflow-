@@ -452,3 +452,12 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 
 /* Stage 2: ensure the demo-only banner respects the hidden attribute. */
 #demo-banner[hidden] { display: none !important; }
+
+/* Mobile layout guard: page content can never widen the layout viewport.
+   Without this, one over-wide grid child (long name, big number) makes the mobile
+   browser widen the page, the fixed bottom nav is sized to that wider page, its
+   tap targets fall off-screen and taps land on the dashboard KPI cards instead.
+   `clip` (unlike `hidden`) creates no scroll container, so the sticky header and
+   inner scrollable tables keep working. */
+html, body { overflow-x: clip; }
+.main-col { min-width: 0; overflow-x: clip; }
